@@ -17084,7 +17084,16 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now || crate::frame::pause_idle_active(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);

@@ -946,6 +946,9 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
+        if pads.iter().flatten().any(PadState::pressed) || !keys.is_empty() {
+            larp_gpu::frame::note_input_activity();
+        }
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
