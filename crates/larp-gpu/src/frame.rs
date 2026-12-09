@@ -333,17 +333,102 @@ mod pause_idle {
         }
     }
 
-    struct Gate {
-        state: Mutex<State>,
+    pub(super) struct Gate {
+        pub(super) state: Mutex<State>,
         wake: Condvar,
+    }
+
+    impl Gate {
+        pub(super) fn new() -> Self {
+            Self {
+                state: Mutex::new(State::default()),
+                wake: Condvar::new(),
+            }
+        }
+
+        pub(super) fn note_input(&self, active_flag: &AtomicBool, now: Instant) -> Option<Duration> {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let slept = s.note_input(now)?;
+            active_flag.store(false, Ordering::Release);
+            drop(s);
+            self.wake.notify_all();
+            Some(slept)
+        }
+
+        pub(super) fn pace_with(
+            &self,
+            paused_flag: &AtomicBool,
+            active_flag: &AtomicBool,
+            cfg: Config,
+            probe: impl Fn() -> bool,
+        ) {
+            let paused = probe();
+            if !paused && !paused_flag.load(Ordering::Acquire) && !active_flag.load(Ordering::Acquire) {
+                return;
+            }
+            paused_flag.store(paused, Ordering::Release);
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            match s.evaluate(paused, now, cfg) {
+                Step::Normal => {
+                    active_flag.store(false, Ordering::Release);
+                }
+                Step::Resumed(reason, slept) => {
+                    active_flag.store(false, Ordering::Release);
+                    drop(s);
+                    tracing::info!(
+                        slept_s = slept.as_secs(),
+                        reason,
+                        "pause-menu idle power-saver resumed"
+                    );
+                }
+                Step::Throttle { entered, deadline } => {
+                    active_flag.store(true, Ordering::Release);
+                    if entered {
+                        tracing::info!(
+                            after_secs = cfg.after.as_secs(),
+                            target_fps = cfg.fps,
+                            "pause-menu idle power-saver engaged (LARP_PAUSE_IDLE_SECS=0 disables)"
+                        );
+                    }
+                    while s.active {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let slice = (deadline - now).min(Duration::from_millis(50));
+                        let (guard, _) = self.wake.wait_timeout(s, slice).unwrap_or_else(|e| e.into_inner());
+                        s = guard;
+                        if !s.active {
+                            return;
+                        }
+                        if !probe() {
+                            s.active = false;
+                            s.paused_since = None;
+                            s.last_present = None;
+                            active_flag.store(false, Ordering::Release);
+                            paused_flag.store(false, Ordering::Release);
+                            let slept = s.entered_at.take().map_or(Duration::ZERO, |t| t.elapsed());
+                            drop(s);
+                            tracing::info!(
+                                slept_s = slept.as_secs(),
+                                reason = "unpaused",
+                                "pause-menu idle power-saver resumed"
+                            );
+                            return;
+                        }
+                    }
+                    if s.active {
+                        s.last_present = Some(Instant::now());
+                    }
+                }
+            }
+        }
     }
 
     fn gate() -> &'static Gate {
         static GATE: OnceLock<Gate> = OnceLock::new();
-        GATE.get_or_init(|| Gate {
-            state: Mutex::new(State::default()),
-            wake: Condvar::new(),
-        })
+        GATE.get_or_init(Gate::new)
     }
 
     pub(super) fn set_probe(probe: fn() -> bool) {
@@ -358,12 +443,7 @@ mod pause_idle {
         if config().is_none() || (!PAUSED.load(Ordering::Acquire) && !ACTIVE.load(Ordering::Acquire)) {
             return;
         }
-        let g = gate();
-        let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slept) = s.note_input(Instant::now()) {
-            ACTIVE.store(false, Ordering::Release);
-            drop(s);
-            g.wake.notify_all();
+        if let Some(slept) = gate().note_input(&ACTIVE, Instant::now()) {
             tracing::info!(
                 slept_s = slept.as_secs(),
                 reason = "input",
@@ -375,68 +455,7 @@ mod pause_idle {
     pub(super) fn pace() {
         let Some(cfg) = config() else { return };
         let Some(&probe) = PROBE.get() else { return };
-        let paused = probe();
-        if !paused && !PAUSED.load(Ordering::Acquire) && !ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
-        PAUSED.store(paused, Ordering::Release);
-        let g = gate();
-        let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        match s.evaluate(paused, now, cfg) {
-            Step::Normal => {
-                ACTIVE.store(false, Ordering::Release);
-            }
-            Step::Resumed(reason, slept) => {
-                ACTIVE.store(false, Ordering::Release);
-                drop(s);
-                tracing::info!(
-                    slept_s = slept.as_secs(),
-                    reason,
-                    "pause-menu idle power-saver resumed"
-                );
-            }
-            Step::Throttle { entered, deadline } => {
-                ACTIVE.store(true, Ordering::Release);
-                if entered {
-                    tracing::info!(
-                        after_secs = cfg.after.as_secs(),
-                        target_fps = cfg.fps,
-                        "pause-menu idle power-saver engaged (LARP_PAUSE_IDLE_SECS=0 disables)"
-                    );
-                }
-                while s.active {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let slice = (deadline - now).min(Duration::from_millis(50));
-                    let (guard, _) = g.wake.wait_timeout(s, slice).unwrap_or_else(|e| e.into_inner());
-                    s = guard;
-                    if !s.active {
-                        return;
-                    }
-                    if !probe() {
-                        s.active = false;
-                        s.paused_since = None;
-                        s.last_present = None;
-                        ACTIVE.store(false, Ordering::Release);
-                        PAUSED.store(false, Ordering::Release);
-                        let slept = s.entered_at.take().map_or(Duration::ZERO, |t| t.elapsed());
-                        drop(s);
-                        tracing::info!(
-                            slept_s = slept.as_secs(),
-                            reason = "unpaused",
-                            "pause-menu idle power-saver resumed"
-                        );
-                        return;
-                    }
-                }
-                if s.active {
-                    s.last_present = Some(Instant::now());
-                }
-            }
-        }
+        gate().pace_with(&PAUSED, &ACTIVE, cfg, probe);
     }
 }
 
@@ -526,5 +545,53 @@ mod pause_idle_tests {
             s.evaluate(false, t_re + Duration::from_secs(12), cfg),
             pause_idle::Step::Resumed("unpaused", Duration::from_secs(12))
         );
+    }
+
+    #[test]
+    fn pause_idle_background_input_wakes_one_fps_sleep_before_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut cfg = pause_idle::parse_config(Some("15"), Some("1")).unwrap();
+        assert_eq!(cfg.interval, Duration::from_secs(1));
+        cfg.after = Duration::from_millis(1);
+
+        let gate = Arc::new(pause_idle::Gate::new());
+        let paused_flag = Arc::new(AtomicBool::new(true));
+        let active_flag = Arc::new(AtomicBool::new(false));
+
+        // Seed state as paused and wait past `cfg.after` so `pace_with` enters
+        // the 1-second throttle sleep immediately (without subtracting from `Instant::now()`).
+        {
+            let mut s = gate.state.lock().unwrap();
+            let _ = s.evaluate(true, Instant::now(), cfg);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Simulate the independent background `"gameinput: poll"` thread waking
+        // the blocked Present thread mid-sleep via `note_input`.
+        let bg_gate = Arc::clone(&gate);
+        let bg_active = Arc::clone(&active_flag);
+        let waker = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !bg_active.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(1), "pace_with never entered sleep");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            bg_gate.note_input(&bg_active, Instant::now())
+        });
+
+        let began = Instant::now();
+        gate.pace_with(&paused_flag, &active_flag, cfg, || true);
+        let elapsed = began.elapsed();
+
+        let woke = waker.join().unwrap();
+        assert!(woke.is_some(), "background input should wake an active throttle sleep");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "background input must wake 1 FPS (1000 ms) sleep early, took {elapsed:?}"
+        );
+        assert!(!active_flag.load(Ordering::Acquire));
     }
 }
