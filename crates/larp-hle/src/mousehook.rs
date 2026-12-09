@@ -418,7 +418,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{is_pause_menu_open, parse_direct_camera};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -433,5 +433,10 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn pause_menu_probe_defaults_false_without_title_image() {
+        assert!(!is_pause_menu_open());
     }
 }
